@@ -1,0 +1,7 @@
+.git
+.env
+*.env
+docker-compose.yml
+README.md
+**/*_test.go
+service-account*.json
