@@ -1,0 +1,44 @@
+# Local development: the API with its own PostgreSQL and Redis.
+#   cp .env.example .env   (set FIREBASE_PROJECT_ID at least)
+#   docker compose up --build
+# On Techomato Cloud only the API image runs; PostgreSQL and Redis are the cloud's managed databases.
+services:
+  api:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://dailyboard:dailyboard@postgres:5432/dailyboard?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      PORT: "8080"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: dailyboard
+      POSTGRES_PASSWORD: dailyboard
+      POSTGRES_DB: dailyboard
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dailyboard"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+
+volumes:
+  pgdata:
