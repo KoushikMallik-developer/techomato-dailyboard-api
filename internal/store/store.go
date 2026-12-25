@@ -1,15 +1,12 @@
-// Package store keeps users, synced items, devices and server reminders in PostgreSQL.
+// Package store keeps users and their synced items in PostgreSQL.
 package store
 
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -21,6 +18,13 @@ var ErrNotFound = errors.New("not found")
 
 // ErrDeleted is returned when the account was deleted after the caller signed in.
 var ErrDeleted = errors.New("account deleted")
+
+// ErrTooMany is returned when a push would take the account past MaxRecords.
+var ErrTooMany = errors.New("too many items")
+
+// MaxRecords is how many items one account may hold, deleted markers included until they are cleaned up.
+// shortcut: counts items, not bytes, so the worst case is MaxRecords times the 256 KB item limit; add a byte count if abuse shows up.
+var MaxRecords = 20000
 
 // Store wraps the database pool.
 type Store struct{ pool *pgxpool.Pool }
@@ -122,6 +126,21 @@ func (s *Store) Push(ctx context.Context, uid, device string, changes []Change) 
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
+	}
+	fresh := 0 // items the server does not hold yet
+	for _, k := range order {
+		if _, ok := cur[k]; !ok {
+			fresh++
+		}
+	}
+	if fresh > 0 { // the user row is locked, so the count cannot change under us
+		var n int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM records WHERE uid = $1`, uid).Scan(&n); err != nil {
+			return nil, nil, err
+		}
+		if n+fresh > MaxRecords {
+			return nil, nil, ErrTooMany
+		}
 	}
 
 	applied := make([]Applied, 0, len(order))
@@ -230,27 +249,6 @@ func (s *Store) Pull(ctx context.Context, uid string, since int64, limit int, fu
 	return p, nil
 }
 
-// Info is a short account summary.
-type Info struct {
-	UID     string `json:"uid"`
-	Email   string `json:"email"`
-	Ver     int64  `json:"ver"`
-	Items   int64  `json:"items"`
-	Devices int64  `json:"devices"`
-}
-
-// UserInfo returns the account summary.
-func (s *Store) UserInfo(ctx context.Context, uid string) (Info, error) {
-	i := Info{UID: uid}
-	err := s.pool.QueryRow(ctx, `SELECT email, ver,
-		(SELECT count(*) FROM records WHERE uid = $1 AND NOT deleted),
-		(SELECT count(*) FROM devices WHERE uid = $1) FROM users WHERE uid = $1`, uid).Scan(&i.Email, &i.Ver, &i.Items, &i.Devices)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return i, ErrNotFound
-	}
-	return i, err
-}
-
 // DeleteUser removes the user and everything stored for them, and remembers when.
 func (s *Store) DeleteUser(ctx context.Context, uid string) error {
 	_, err := s.pool.Exec(ctx, `WITH mark AS (INSERT INTO deleted_users (uid) VALUES ($1) ON CONFLICT (uid) DO UPDATE SET at = now())
@@ -258,149 +256,9 @@ func (s *Store) DeleteUser(ctx context.Context, uid string) error {
 	return err
 }
 
-// Device is a phone that can receive push.
-type Device struct {
-	ID       string `json:"id"`
-	Platform string `json:"platform"`
-	Kind     string `json:"kind"`
-	Token    string `json:"token"`
-}
-
-// UpsertDevice saves a device for the user. A device that was signed in to another account moves to this one
-// and loses the old account's reminders.
-func (s *Store) UpsertDevice(ctx context.Context, uid string, d Device) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
-	if _, err := tx.Exec(ctx, `DELETE FROM reminders WHERE device_id = $1 AND device_id IN (SELECT id FROM devices WHERE id = $1 AND uid <> $2)`, d.ID, uid); err != nil {
-		return err
-	}
-	if d.Token != "" { // one push token belongs to one phone: drop stale rows that carry it
-		if _, err := tx.Exec(ctx, `DELETE FROM devices WHERE token = $1 AND id <> $2`, d.Token, d.ID); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO devices (id, uid, platform, kind, token) VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (id) DO UPDATE SET uid = EXCLUDED.uid, platform = EXCLUDED.platform, kind = EXCLUDED.kind, token = EXCLUDED.token, updated_at = now()`,
-		d.ID, uid, d.Platform, d.Kind, d.Token); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
-}
-
-// DeleteDevice removes the user's device, for sign-out.
-func (s *Store) DeleteDevice(ctx context.Context, uid, id string) error {
-	t, err := s.pool.Exec(ctx, `DELETE FROM devices WHERE id = $1 AND uid = $2`, id, uid)
-	if err != nil {
-		return err
-	}
-	if t.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
-// RemoveDevice drops a device whose push token the push service no longer accepts.
-func (s *Store) RemoveDevice(ctx context.Context, id string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM devices WHERE id = $1`, id)
-	return err
-}
-
-// Reminder is a notification the server sends at a time.
-type Reminder struct {
-	At    time.Time `json:"-"`
-	AtMS  int64     `json:"at"` // unix milliseconds, as the phone sends it
-	Title string    `json:"title"`
-	Body  string    `json:"body"`
-	Loud  bool      `json:"loud,omitempty"` // alarm tone and alarm channel
-}
-
-// Key identifies a reminder so the same one sent again is not pushed twice.
-func (r Reminder) Key() string {
-	h := sha256.Sum256([]byte(strconv.FormatInt(r.At.UnixMilli(), 10) + "\x00" + r.Title + "\x00" + r.Body))
-	return hex.EncodeToString(h[:16])
-}
-
-// ReplaceReminders sets the device's server reminders to exactly this list. Ones already sent are kept, so they are not sent again.
-func (s *Store) ReplaceReminders(ctx context.Context, uid, deviceID string, list []Reminder) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
-	var owner string
-	if err := tx.QueryRow(ctx, `SELECT uid FROM devices WHERE id = $1 FOR UPDATE`, deviceID).Scan(&owner); err != nil || owner != uid {
-		if err == nil || errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		return err
-	}
-	keys := make([]string, len(list))
-	for i, r := range list {
-		keys[i] = r.Key()
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM reminders WHERE device_id = $1 AND sent_at IS NULL AND NOT (key = ANY($2::text[]))`, deviceID, keys); err != nil {
-		return err
-	}
-	b := &pgx.Batch{}
-	for i, r := range list {
-		b.Queue(`INSERT INTO reminders (device_id, key, at, title, body, loud) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (device_id, key) DO NOTHING`,
-			deviceID, keys[i], r.At, r.Title, r.Body, r.Loud)
-	}
-	if b.Len() > 0 {
-		if err := tx.SendBatch(ctx, b).Close(); err != nil {
-			return err
-		}
-	}
-	return tx.Commit(ctx)
-}
-
-// Due is a reminder ready to send, with where to send it.
-type Due struct {
-	ID       int64
-	DeviceID string
-	Kind     string
-	Platform string
-	Token    string
-	At       time.Time
-	Title    string
-	Body     string
-	Loud     bool
-	Stale    bool // too late to be useful: marked done without sending
-}
-
-// TakeDue marks up to limit due reminders as sent and returns them. Marking first means a crash sends a reminder
-// at most once, never twice; several servers can run this at once without sending the same one.
-func (s *Store) TakeDue(ctx context.Context, now time.Time, limit int, staleAfter time.Duration) ([]Due, error) {
-	rows, err := s.pool.Query(ctx, `WITH due AS (
-			SELECT id FROM reminders WHERE sent_at IS NULL AND at <= $1 ORDER BY at LIMIT $2 FOR UPDATE SKIP LOCKED)
-		UPDATE reminders r SET sent_at = $1 FROM due, devices d
-		WHERE r.id = due.id AND d.id = r.device_id
-		RETURNING r.id, r.device_id, d.kind, d.platform, d.token, r.at, r.title, r.body, r.loud`, now, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Due
-	for rows.Next() {
-		var d Due
-		if err := rows.Scan(&d.ID, &d.DeviceID, &d.Kind, &d.Platform, &d.Token, &d.At, &d.Title, &d.Body, &d.Loud); err != nil {
-			return nil, err
-		}
-		d.Stale = now.Sub(d.At) > staleAfter
-		out = append(out, d)
-	}
-	return out, rows.Err()
-}
-
-// Cleanup removes sent reminders after two days, and deleted-item and deleted-account markers older than tombstoneDays,
+// Cleanup removes deleted-item and deleted-account markers older than tombstoneDays,
 // remembering the highest removed version so a phone that was away longer than that rebuilds instead of keeping deleted items.
 func (s *Store) Cleanup(ctx context.Context, now time.Time, tombstoneDays int) error {
-	if _, err := s.pool.Exec(ctx, `DELETE FROM reminders WHERE sent_at IS NOT NULL AND sent_at < $1`, now.Add(-48*time.Hour)); err != nil {
-		return fmt.Errorf("clean reminders: %w", err)
-	}
 	cut := now.Add(-time.Duration(tombstoneDays) * 24 * time.Hour)
 	_, err := s.pool.Exec(ctx, `WITH gone AS (
 			DELETE FROM records WHERE deleted AND updated_at < $1 RETURNING uid, ver),

@@ -43,7 +43,4 @@ func TestRedis(t *testing.T) {
 	if !r.Allow(ctx, key) || !r.Allow(ctx, key) || r.Allow(ctx, key) {
 		t.Fatal("third request should be refused")
 	}
-	if !r.Acquire(ctx, key, "a", time.Second) || r.Acquire(ctx, key, "b", time.Second) || !r.Acquire(ctx, key, "a", time.Second) {
-		t.Fatal("lease should belong to the first holder")
-	}
 }

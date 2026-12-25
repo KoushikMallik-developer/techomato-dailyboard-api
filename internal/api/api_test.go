@@ -128,34 +128,6 @@ func TestAPI(t *testing.T) {
 		t.Errorf("negative since: %d", c)
 	}
 
-	// Devices and reminders.
-	at := time.Now().Add(time.Hour).UnixMilli()
-	rem := `{"items":[{"at":` + jsonNum(at) + `,"title":"Bill","body":"due","loud":false}]}`
-	if c, _ := do(t, ts, "PUT", "/v1/devices/phone-aaaa/reminders", "tok-a", rem); c != 404 {
-		t.Fatalf("reminders before register: %d", c)
-	}
-	if c, _ := do(t, ts, "POST", "/v1/devices", "tok-a", `{"id":"phone-aaaa","platform":"android","kind":"fcm","token":""}`); c != 400 {
-		t.Fatalf("fcm without token: %d", c)
-	}
-	if c, _ := do(t, ts, "POST", "/v1/devices", "tok-a", `{"id":"phone-aaaa","platform":"android","kind":"fcm","token":"t"}`); c != 200 {
-		t.Fatalf("register: %d", c)
-	}
-	if c, b := do(t, ts, "PUT", "/v1/devices/phone-aaaa/reminders", "tok-a", rem); c != 200 || b["saved"].(float64) != 1 {
-		t.Fatalf("reminders: %d %v", c, b)
-	}
-	if c, _ := do(t, ts, "PUT", "/v1/devices/phone-aaaa/reminders", "tok-b", rem); c != 404 {
-		t.Fatalf("other user's device: %d", c)
-	}
-	old := `{"items":[{"at":1000,"title":"x"}]}`
-	if c, _ := do(t, ts, "PUT", "/v1/devices/phone-aaaa/reminders", "tok-a", old); c != 400 {
-		t.Fatalf("old reminder: %d", c)
-	}
-	if c, b := do(t, ts, "GET", "/v1/me", "tok-a", ""); c != 200 || b["devices"].(float64) != 1 || b["items"].(float64) != 2 {
-		t.Fatalf("me %d %v", c, b)
-	}
-	if c, _ := do(t, ts, "DELETE", "/v1/devices/phone-aaaa", "tok-a", ""); c != 204 {
-		t.Fatalf("delete device: %d", c)
-	}
 	if c, _ := do(t, ts, "DELETE", "/v1/account", "tok-a", ""); c != 204 {
 		t.Fatalf("delete account: %d", c)
 	}
@@ -176,6 +148,25 @@ func TestAPI(t *testing.T) {
 	}
 }
 
+func TestAccountCap(t *testing.T) {
+	defer func(n int) { store.MaxRecords = n }(store.MaxRecords)
+	store.MaxRecords = 2
+	ts := newServer(t, 1000)
+	if c, b := do(t, ts, "POST", "/v1/sync", "tok-a", `{"changes":[{"col":"a","id":"1","data":1},{"col":"a","id":"2","data":2}]}`); c != 200 {
+		t.Fatalf("up to the cap: %d %v", c, b)
+	}
+	if c, b := do(t, ts, "POST", "/v1/sync", "tok-a", `{"changes":[{"col":"a","id":"3","data":3}]}`); c != 413 || b["error"] != "too_many_items" {
+		t.Fatalf("past the cap: %d %v", c, b)
+	}
+	if c, _ := do(t, ts, "POST", "/v1/sync", "tok-b", `{"changes":[{"col":"a","id":"1","data":1}]}`); c != 200 {
+		t.Fatalf("another account is not affected: %d", c)
+	}
+	// Items already held can still be changed or deleted.
+	if c, b := do(t, ts, "POST", "/v1/sync", "tok-a", `{"changes":[{"col":"a","id":"1","data":5,"base":1},{"col":"a","id":"2","del":true,"base":2}]}`); c != 200 || len(b["applied"].([]any)) != 2 {
+		t.Fatalf("change at the cap: %d %v", c, b)
+	}
+}
+
 func TestDeleteOnAnotherReplica(t *testing.T) {
 	pool := testdb.New(t)
 	a, b := serve(t, pool, 100), serve(t, pool, 100)
@@ -191,8 +182,6 @@ func TestDeleteOnAnotherReplica(t *testing.T) {
 		t.Fatalf("second push: %d %v", c, body)
 	}
 }
-
-func jsonNum(n int64) string { b, _ := json.Marshal(n); return string(b) }
 
 func TestCORSAndRateLimit(t *testing.T) {
 	ts := newServer(t, 3)
@@ -213,11 +202,11 @@ func TestCORSAndRateLimit(t *testing.T) {
 		t.Fatal("unknown origin allowed")
 	}
 	for i := 0; i < 3; i++ {
-		if c, _ := do(t, ts, "GET", "/v1/me", "tok-r", ""); c != 200 {
+		if c, _ := do(t, ts, "GET", "/v1/sync", "tok-r", ""); c != 200 {
 			t.Fatalf("request %d: %d", i, c)
 		}
 	}
-	if c, _ := do(t, ts, "GET", "/v1/me", "tok-r", ""); c != 429 {
+	if c, _ := do(t, ts, "GET", "/v1/sync", "tok-r", ""); c != 429 {
 		t.Fatalf("fourth request: %d", c)
 	}
 }

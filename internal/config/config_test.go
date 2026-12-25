@@ -1,10 +1,6 @@
 package config
 
-import (
-	"encoding/base64"
-	"testing"
-	"time"
-)
+import "testing"
 
 func TestLoad(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
@@ -15,18 +11,15 @@ func TestLoad(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://x")
 	t.Setenv("FIREBASE_PROJECT_ID", "p")
 	t.Setenv("PORT", "9000")
-	t.Setenv("FIREBASE_SERVICE_ACCOUNT", base64.StdEncoding.EncodeToString([]byte(`{"type":"service_account"}`)))
-	t.Setenv("PUSH_INTERVAL", "5s")
 	t.Setenv("CORS_ORIGINS", "https://a, https://b")
 	c, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Addr() != "0.0.0.0:9000" || string(c.FirebaseServiceAccount) != `{"type":"service_account"}` || c.PushInterval != 5*time.Second || len(c.CORSOrigins) != 2 || !c.PushWorker {
+	if c.Addr() != "0.0.0.0:9000" || len(c.CORSOrigins) != 2 || c.TombstoneDays != 180 {
 		t.Fatalf("%+v", c)
 	}
-	t.Setenv("FIREBASE_SERVICE_ACCOUNT", "not base64 !!")
-	t.Setenv("PUSH_WORKER", "maybe")
+	t.Setenv("TOMBSTONE_DAYS", "soon")
 	if _, err := Load(); err == nil {
 		t.Fatal("bad values should fail")
 	}
