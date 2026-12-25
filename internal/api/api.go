@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/KoushikMallik-developer/techomato-dailyboard-api/internal/auth"
 	"github.com/KoushikMallik-developer/techomato-dailyboard-api/internal/limit"
@@ -25,21 +24,16 @@ type Backend interface {
 	EnsureUser(ctx context.Context, uid, email string, signedIn time.Time) error
 	Push(ctx context.Context, uid, device string, changes []store.Change) ([]store.Applied, []store.Record, error)
 	Pull(ctx context.Context, uid string, since int64, limit int, full bool) (store.Page, error)
-	UserInfo(ctx context.Context, uid string) (store.Info, error)
 	DeleteUser(ctx context.Context, uid string) error
-	UpsertDevice(ctx context.Context, uid string, d store.Device) error
-	DeleteDevice(ctx context.Context, uid, id string) error
-	ReplaceReminders(ctx context.Context, uid, deviceID string, list []store.Reminder) error
 }
 
 // Limits on what one request may carry.
 const (
-	MaxBody      = 8 << 20   // bytes in a request body
-	MaxChanges   = 500       // items in one push
-	MaxItem      = 256 << 10 // bytes in one item
-	MaxPull      = 1000      // items in one pull page
-	DefaultPull  = 500
-	MaxReminders = 500
+	MaxBody     = 8 << 20   // bytes in a request body
+	MaxChanges  = 500       // items in one push
+	MaxItem     = 256 << 10 // bytes in one item
+	MaxPull     = 1000      // items in one pull page
+	DefaultPull = 500
 )
 
 // Server holds the handlers' dependencies.
@@ -65,12 +59,8 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"service": "techomato-dailyboard-api", "version": s.Version})
 	})
-	m.Handle("GET /v1/me", s.user(s.me))
 	m.Handle("GET /v1/sync", s.user(s.pull))
 	m.Handle("POST /v1/sync", s.user(s.push))
-	m.Handle("POST /v1/devices", s.user(s.putDevice))
-	m.Handle("DELETE /v1/devices/{id}", s.user(s.deleteDevice))
-	m.Handle("PUT /v1/devices/{id}/reminders", s.user(s.putReminders))
 	m.Handle("DELETE /v1/account", s.user(s.deleteAccount))
 	return s.recover(s.cors(m))
 }
@@ -130,15 +120,6 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (s *Server) me(w http.ResponseWriter, r *http.Request, u auth.User) {
-	info, err := s.Store.UserInfo(r.Context(), u.UID)
-	if err != nil {
-		s.serverError(w, "user info", err)
-		return
-	}
-	writeJSON(w, http.StatusOK, info)
 }
 
 func (s *Server) pull(w http.ResponseWriter, r *http.Request, u auth.User) {
@@ -203,6 +184,10 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, u auth.User) {
 	}
 	applied, conflicts, err := s.Store.Push(r.Context(), u.UID, b.Device, b.Changes)
 	if err != nil {
+		if errors.Is(err, store.ErrTooMany) {
+			fail(w, http.StatusRequestEntityTooLarge, "too_many_items", "This account holds the most items allowed ("+strconv.Itoa(store.MaxRecords)+"). Deleted items still count until they are cleaned up after 180 days.")
+			return
+		}
 		if errors.Is(err, store.ErrNotFound) {
 			s.known.Delete(u.UID) // another replica deleted the account: check again on the next request
 		}
@@ -239,77 +224,6 @@ func checkChange(c *store.Change) string {
 		return "data is not valid JSON."
 	}
 	return ""
-}
-
-func (s *Server) putDevice(w http.ResponseWriter, r *http.Request, u auth.User) {
-	var d store.Device
-	if !readJSON(w, r, &d) {
-		return
-	}
-	switch {
-	case !deviceRe.MatchString(d.ID):
-		fail(w, http.StatusBadRequest, "bad_request", "id must be 8 to 64 letters, digits, _ or -.")
-	case d.Platform != "android" && d.Platform != "ios" && d.Platform != "web":
-		fail(w, http.StatusBadRequest, "bad_request", "platform must be android, ios or web.")
-	case d.Kind != "fcm" && d.Kind != "expo" && d.Kind != "none":
-		fail(w, http.StatusBadRequest, "bad_request", "kind must be fcm, expo or none.")
-	case len(d.Token) > 4096 || (d.Kind != "none" && d.Token == ""):
-		fail(w, http.StatusBadRequest, "bad_request", "token is missing or too long.")
-	default:
-		if d.Kind == "none" {
-			d.Token = ""
-		}
-		if err := s.Store.UpsertDevice(r.Context(), u.UID, d); err != nil {
-			s.serverError(w, "upsert device", err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-	}
-}
-
-func (s *Server) deleteDevice(w http.ResponseWriter, r *http.Request, u auth.User) {
-	err := s.Store.DeleteDevice(r.Context(), u.UID, r.PathValue("id"))
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		s.serverError(w, "delete device", err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent) // already gone counts as done
-}
-
-func (s *Server) putReminders(w http.ResponseWriter, r *http.Request, u auth.User) {
-	var b struct {
-		Items []store.Reminder `json:"items"`
-	}
-	if !readJSON(w, r, &b) {
-		return
-	}
-	if len(b.Items) > MaxReminders {
-		fail(w, http.StatusRequestEntityTooLarge, "too_many_reminders", "Send at most 500 reminders.")
-		return
-	}
-	now := s.Now()
-	for i := range b.Items {
-		it := &b.Items[i]
-		it.At = time.UnixMilli(it.AtMS)
-		if it.At.Before(now.Add(-time.Hour)) || it.At.After(now.Add(400*24*time.Hour)) {
-			fail(w, http.StatusBadRequest, "bad_reminder", "Reminder "+strconv.Itoa(i)+": time must be within the next 400 days.")
-			return
-		}
-		if it.Title == "" || utf8.RuneCountInString(it.Title) > 200 || utf8.RuneCountInString(it.Body) > 500 {
-			fail(w, http.StatusBadRequest, "bad_reminder", "Reminder "+strconv.Itoa(i)+": title is required (up to 200 characters), body up to 500.")
-			return
-		}
-	}
-	err := s.Store.ReplaceReminders(r.Context(), u.UID, r.PathValue("id"), b.Items)
-	if errors.Is(err, store.ErrNotFound) {
-		fail(w, http.StatusNotFound, "unknown_device", "Register this device first.")
-		return
-	}
-	if err != nil {
-		s.serverError(w, "replace reminders", err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]int{"saved": len(b.Items)})
 }
 
 func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request, u auth.User) {
