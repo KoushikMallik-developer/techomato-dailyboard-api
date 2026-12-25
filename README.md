@@ -25,12 +25,12 @@ Every `/v1` call needs `Authorization: Bearer <Firebase ID token>`. Errors are `
 | --- | --- |
 | `GET /health` | `200 {"ok":true}` when the database answers. Use as the health check path. |
 | `GET /v1/me` | Account summary: uid, email, version, item and device counts. |
-| `GET /v1/sync?since=N&limit=500` | Changes after version N, oldest first: `{changes:[{col,id,ver,data,del}], cursor, more, reset}`. Repeat while `more` is true. |
+| `GET /v1/sync?since=N&limit=500` | Changes after version N, oldest first: `{changes:[{col,id,ver,data,del}], cursor, more, reset}`. Repeat while `more` is true. On later pages of a download that started at 0 or after `reset`, add `full=1`. |
 | `POST /v1/sync` | Body `{device, changes:[{col,id,data,del,base}]}` (up to 500 changes, 256 KB per item). Returns `{applied:[{col,id,ver}], conflicts:[{col,id,ver,data,del}]}`. |
 | `POST /v1/devices` | Register a phone for push: `{id, platform: android|ios|web, kind: fcm|expo|none, token}`. |
 | `DELETE /v1/devices/{id}` | Forget a phone (sign-out). |
 | `PUT /v1/devices/{id}/reminders` | Replace the phone's server reminders: `{items:[{at (unix ms), title, body, loud}]}` (up to 500, within 400 days). Each is pushed once at its time; ones more than an hour late are dropped. |
-| `DELETE /v1/account` | Delete everything stored for the user. The app deletes the Firebase login after this. |
+| `DELETE /v1/account` | Delete everything stored for the user. The app deletes the Firebase login after this. Sign-ins made before the delete get `401`, so another phone cannot put data back. The account id and time are kept for `TOMBSTONE_DAYS`. |
 
 Limits: 240 requests a minute per user (`RATE_LIMIT_PER_MINUTE`), 8 MB per request.
 
@@ -64,7 +64,7 @@ TEST_REDIS_URL=redis://localhost:6379/0 go test -race ./...
 | `EXPO_ACCESS_TOKEN` | no | Only if Enhanced push security is on in the Expo account. |
 | `PORT`, `HOST` | no | Set by Techomato Cloud. Default `8080`, `0.0.0.0`. |
 | `CORS_ORIGINS` | no | Allowed browser origins for the web app, comma separated. Default `*` (safe: requests carry a token, not cookies). |
-| `PUSH_WORKER`, `PUSH_INTERVAL` | no | Turn the reminder sender off, or change how often it looks (default `true`, `20s`). |
+| `PUSH_WORKER`, `PUSH_INTERVAL` | no | Turn the reminder sender off, or change how often it looks (default `true`, `20s`). The same worker removes old delete markers every hour, so turning it off stops that cleanup too. |
 | `TOMBSTONE_DAYS` | no | How long delete markers are kept (default `180`). |
 
 ## Deploy on Techomato Cloud

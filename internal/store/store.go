@@ -19,6 +19,9 @@ import (
 // ErrNotFound is returned when a device does not exist or belongs to someone else.
 var ErrNotFound = errors.New("not found")
 
+// ErrDeleted is returned when the account was deleted after the caller signed in.
+var ErrDeleted = errors.New("account deleted")
+
 // Store wraps the database pool.
 type Store struct{ pool *pgxpool.Pool }
 
@@ -26,9 +29,17 @@ type Store struct{ pool *pgxpool.Pool }
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 // EnsureUser creates the user row on first contact and refreshes the email and last-seen time.
-func (s *Store) EnsureUser(ctx context.Context, uid, email string) error {
-	_, err := s.pool.Exec(ctx, `INSERT INTO users (uid, email) VALUES ($1, $2)
-		ON CONFLICT (uid) DO UPDATE SET email = EXCLUDED.email, seen_at = now()`, uid, email)
+// A deleted account comes back only for a sign-in made after the delete, and then counts changes from the current time,
+// so its versions stay above every cursor the user's phones still hold.
+func (s *Store) EnsureUser(ctx context.Context, uid, email string, signedIn time.Time) error {
+	t, err := s.pool.Exec(ctx, `INSERT INTO users (uid, email, ver)
+		SELECT $1::text, $2::text, CASE WHEN d.uid IS NULL THEN 0 ELSE (extract(epoch FROM now()) * 1000)::bigint END
+		FROM (SELECT 1) one LEFT JOIN deleted_users d ON d.uid = $1::text
+		WHERE d.uid IS NULL OR d.at < $3::timestamptz
+		ON CONFLICT (uid) DO UPDATE SET email = EXCLUDED.email, seen_at = now()`, uid, email, signedIn)
+	if err == nil && t.RowsAffected() == 0 {
+		return ErrDeleted
+	}
 	return err
 }
 
@@ -179,9 +190,10 @@ type Page struct {
 }
 
 // Pull returns the user's changes with a version above since, oldest first.
-func (s *Store) Pull(ctx context.Context, uid string, since int64, limit int) (Page, error) {
+// full marks a later page of a download that started from nothing: it must not be restarted, or it could never finish.
+func (s *Store) Pull(ctx context.Context, uid string, since int64, limit int, full bool) (Page, error) {
 	p := Page{Changes: []Record{}, Cursor: since}
-	if since > 0 {
+	if since > 0 && !full {
 		var purged int64
 		if err := s.pool.QueryRow(ctx, `SELECT purged_ver FROM users WHERE uid = $1`, uid).Scan(&purged); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return p, err
@@ -239,9 +251,10 @@ func (s *Store) UserInfo(ctx context.Context, uid string) (Info, error) {
 	return i, err
 }
 
-// DeleteUser removes the user and everything stored for them.
+// DeleteUser removes the user and everything stored for them, and remembers when.
 func (s *Store) DeleteUser(ctx context.Context, uid string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM users WHERE uid = $1`, uid)
+	_, err := s.pool.Exec(ctx, `WITH mark AS (INSERT INTO deleted_users (uid) VALUES ($1) ON CONFLICT (uid) DO UPDATE SET at = now())
+		DELETE FROM users WHERE uid = $1`, uid)
 	return err
 }
 
@@ -382,7 +395,7 @@ func (s *Store) TakeDue(ctx context.Context, now time.Time, limit int, staleAfte
 	return out, rows.Err()
 }
 
-// Cleanup removes sent reminders after two days and deleted-item markers older than tombstoneDays,
+// Cleanup removes sent reminders after two days, and deleted-item and deleted-account markers older than tombstoneDays,
 // remembering the highest removed version so a phone that was away longer than that rebuilds instead of keeping deleted items.
 func (s *Store) Cleanup(ctx context.Context, now time.Time, tombstoneDays int) error {
 	if _, err := s.pool.Exec(ctx, `DELETE FROM reminders WHERE sent_at IS NOT NULL AND sent_at < $1`, now.Add(-48*time.Hour)); err != nil {
@@ -395,6 +408,9 @@ func (s *Store) Cleanup(ctx context.Context, now time.Time, tombstoneDays int) e
 		UPDATE users u SET purged_ver = GREATEST(u.purged_ver, top.ver) FROM top WHERE u.uid = top.uid`, cut)
 	if err != nil {
 		return fmt.Errorf("clean deleted items: %w", err)
+	}
+	if _, err := s.pool.Exec(ctx, `DELETE FROM deleted_users WHERE at < $1`, cut); err != nil {
+		return fmt.Errorf("clean deleted accounts: %w", err)
 	}
 	return nil
 }

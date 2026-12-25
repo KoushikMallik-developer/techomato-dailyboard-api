@@ -19,7 +19,7 @@ func setup(t *testing.T) (*store.Store, context.Context) {
 	s := store.New(pool)
 	ctx := context.Background()
 	for _, u := range []string{"u1", "u2"} {
-		if err := s.EnsureUser(ctx, u, u+"@x.y"); err != nil {
+		if err := s.EnsureUser(ctx, u, u+"@x.y", time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -40,7 +40,7 @@ func TestPushPullAndConflicts(t *testing.T) {
 	if _, _, err := s.Push(ctx, "u2", "x", []store.Change{{Col: "habits", ID: "1", Data: raw(`{"n":"Other"}`)}}); err != nil {
 		t.Fatal(err)
 	}
-	p, err := s.Pull(ctx, "u1", 0, 10)
+	p, err := s.Pull(ctx, "u1", 0, 10, false)
 	if err != nil || len(p.Changes) != 3 || p.Cursor != 3 || p.More {
 		t.Fatalf("pull: %+v %v", p, err)
 	}
@@ -64,23 +64,23 @@ func TestPushPullAndConflicts(t *testing.T) {
 	if ap[0].Ver != 5 {
 		t.Fatalf("delete version %v", ap)
 	}
-	p, _ = s.Pull(ctx, "u1", 0, 10)
+	p, _ = s.Pull(ctx, "u1", 0, 10, false)
 	for _, r := range p.Changes {
 		if r.ID == "2" && r.Col == "habits" {
 			t.Fatal("full pull should skip deleted items")
 		}
 	}
-	p, _ = s.Pull(ctx, "u1", 3, 10)
+	p, _ = s.Pull(ctx, "u1", 3, 10, false)
 	if len(p.Changes) != 2 || !p.Changes[1].Del || p.Changes[1].Data != nil || p.Cursor != 5 {
 		t.Fatalf("pull after 3: %+v", p)
 	}
 	// Paging.
-	p, _ = s.Pull(ctx, "u1", 0, 1)
+	p, _ = s.Pull(ctx, "u1", 0, 1, false)
 	if len(p.Changes) != 1 || !p.More || p.Cursor != p.Changes[0].Ver {
 		t.Fatalf("paging: %+v", p)
 	}
 	// Nothing new: the cursor stays.
-	p, _ = s.Pull(ctx, "u1", 5, 10)
+	p, _ = s.Pull(ctx, "u1", 5, 10, false)
 	if len(p.Changes) != 0 || p.Cursor != 5 {
 		t.Fatalf("empty pull: %+v", p)
 	}
@@ -119,7 +119,7 @@ func TestConcurrentPushesKeepOrder(t *testing.T) {
 			finished = true
 		default:
 		}
-		p, err := s.Pull(ctx, "u1", cursor, 7)
+		p, err := s.Pull(ctx, "u1", cursor, 7, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +134,7 @@ func TestConcurrentPushesKeepOrder(t *testing.T) {
 			cursor = r.Ver
 		}
 		if finished && !p.More {
-			p, _ = s.Pull(ctx, "u1", cursor, 1000)
+			p, _ = s.Pull(ctx, "u1", cursor, 1000, false)
 			if len(p.Changes) == 0 {
 				break
 			}
@@ -152,13 +152,16 @@ func TestCleanupForcesReset(t *testing.T) {
 	if err := s.Cleanup(ctx, time.Now().Add(200*24*time.Hour), 180); err != nil {
 		t.Fatal(err)
 	}
-	p, _ := s.Pull(ctx, "u1", 2, 10)
+	p, _ := s.Pull(ctx, "u1", 2, 10, false)
 	if !p.Reset || len(p.Changes) != 1 || p.Changes[0].ID != "2" {
 		t.Fatalf("a phone older than the cleanup should rebuild: %+v", p)
 	}
-	p, _ = s.Pull(ctx, "u1", 3, 10)
+	p, _ = s.Pull(ctx, "u1", 3, 10, false)
 	if p.Reset {
 		t.Fatal("an up-to-date phone needs no rebuild")
+	}
+	if p, _ = s.Pull(ctx, "u1", 2, 10, true); p.Reset {
+		t.Fatal("a later page of a full download must not restart it")
 	}
 }
 

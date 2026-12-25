@@ -22,9 +22,9 @@ import (
 // Backend is what the handlers need from the store.
 type Backend interface {
 	Ping(ctx context.Context) error
-	EnsureUser(ctx context.Context, uid, email string) error
+	EnsureUser(ctx context.Context, uid, email string, signedIn time.Time) error
 	Push(ctx context.Context, uid, device string, changes []store.Change) ([]store.Applied, []store.Record, error)
-	Pull(ctx context.Context, uid string, since int64, limit int) (store.Page, error)
+	Pull(ctx context.Context, uid string, since int64, limit int, full bool) (store.Page, error)
 	UserInfo(ctx context.Context, uid string) (store.Info, error)
 	DeleteUser(ctx context.Context, uid string) error
 	UpsertDevice(ctx context.Context, uid string, d store.Device) error
@@ -78,6 +78,7 @@ func (s *Server) Handler() http.Handler {
 type ctxKey struct{}
 
 // user checks the Firebase token, requires a verified email, applies the rate limit and makes sure the user row exists.
+// Deleting the account needs no row, so a delete whose reply was lost can be asked again.
 func (s *Server) user(next func(http.ResponseWriter, *http.Request, auth.User)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := r.Header.Get("Authorization")
@@ -103,8 +104,14 @@ func (s *Server) user(next func(http.ResponseWriter, *http.Request, auth.User)) 
 			fail(w, http.StatusTooManyRequests, "rate_limited", "Too many requests. Try again in a minute.")
 			return
 		}
-		if t, ok := s.known.Load(u.UID); !ok || s.Now().Sub(t.(time.Time)) > s.knownTTL {
-			if err := s.Store.EnsureUser(r.Context(), u.UID, u.Email); err != nil {
+		deleting := r.Method == http.MethodDelete && r.URL.Path == "/v1/account"
+		if t, ok := s.known.Load(u.UID); !deleting && (!ok || s.Now().Sub(t.(time.Time)) > s.knownTTL) {
+			err := s.Store.EnsureUser(r.Context(), u.UID, u.Email, u.SignedIn)
+			if errors.Is(err, store.ErrDeleted) {
+				fail(w, http.StatusUnauthorized, "unauthorized", "This account's data was deleted. Sign in again.")
+				return
+			}
+			if err != nil {
 				s.serverError(w, "ensure user", err)
 				return
 			}
@@ -151,7 +158,7 @@ func (s *Server) pull(w http.ResponseWriter, r *http.Request, u auth.User) {
 			return
 		}
 	}
-	p, err := s.Store.Pull(r.Context(), u.UID, since, n)
+	p, err := s.Store.Pull(r.Context(), u.UID, since, n, q.Get("full") == "1")
 	if err != nil {
 		s.serverError(w, "pull", err)
 		return
@@ -196,6 +203,9 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request, u auth.User) {
 	}
 	applied, conflicts, err := s.Store.Push(r.Context(), u.UID, b.Device, b.Changes)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.known.Delete(u.UID) // another replica deleted the account: check again on the next request
+		}
 		s.serverError(w, "push", err)
 		return
 	}

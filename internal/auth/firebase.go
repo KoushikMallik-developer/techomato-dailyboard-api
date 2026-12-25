@@ -27,8 +27,9 @@ const GoogleCertsURL = "https://www.googleapis.com/robot/v1/metadata/x509/secure
 type User struct {
 	UID      string
 	Email    string
-	Verified bool   // email_verified claim
-	Provider string // firebase.sign_in_provider, e.g. password or google.com
+	Verified bool      // email_verified claim
+	Provider string    // firebase.sign_in_provider, e.g. password or google.com
+	SignedIn time.Time // auth_time claim: when the password or Google sign-in happened, kept across token refreshes
 }
 
 // Verifier checks tokens. It is safe for concurrent use.
@@ -96,7 +97,7 @@ func (f *Firebase) Verify(ctx context.Context, token string) (User, error) {
 	if c.AuthTime == 0 || time.Unix(c.AuthTime, 0).After(now.Add(30*time.Second)) {
 		return User{}, fmt.Errorf("%w: bad auth_time", ErrInvalid)
 	}
-	return User{UID: c.Subject, Email: c.Email, Verified: c.EmailVerified, Provider: c.Firebase.SignInProvider}, nil
+	return User{UID: c.Subject, Email: c.Email, Verified: c.EmailVerified, Provider: c.Firebase.SignInProvider, SignedIn: time.Unix(c.AuthTime, 0)}, nil
 }
 
 // key returns the public key for kid, refreshing the cached set when it has expired or the kid is new.
