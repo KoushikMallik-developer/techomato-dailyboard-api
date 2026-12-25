@@ -1,4 +1,4 @@
-// Package limit holds the request limiter and the push-worker lease, backed by Redis when it is configured
+// Package limit holds the request limiter, backed by Redis when it is configured
 // and by memory otherwise (fine for one replica).
 package limit
 
@@ -16,12 +16,7 @@ type Limiter interface {
 	Allow(ctx context.Context, key string) bool
 }
 
-// Lease lets one replica at a time run the push worker.
-type Lease interface {
-	Acquire(ctx context.Context, name, holder string, ttl time.Duration) bool
-}
-
-// Redis implements both on a Redis server.
+// Redis implements the limiter on a Redis server.
 type Redis struct {
 	C         *redis.Client
 	PerMinute int
@@ -41,28 +36,7 @@ func (r *Redis) Allow(ctx context.Context, key string) bool {
 	return n <= int64(r.PerMinute)
 }
 
-// Acquire takes or renews the lease when it is free or already ours.
-func (r *Redis) Acquire(ctx context.Context, name, holder string, ttl time.Duration) bool {
-	k := "dailyboard:lease:" + name
-	ok, err := r.C.SetNX(ctx, k, holder, ttl).Result()
-	if err != nil {
-		return true // no Redis: every replica works; the database still stops double sends
-	}
-	if ok {
-		return true
-	}
-	cur, err := r.C.Get(ctx, k).Result()
-	if err != nil {
-		return false
-	}
-	if cur == holder {
-		r.C.Expire(ctx, k, ttl)
-		return true
-	}
-	return false
-}
-
-// Memory implements both in process.
+// Memory implements the limiter in process.
 type Memory struct {
 	PerMinute int
 	Now       func() time.Time
@@ -83,6 +57,3 @@ func (m *Memory) Allow(_ context.Context, key string) bool {
 	m.counts[key]++
 	return m.counts[key] <= m.PerMinute
 }
-
-// Acquire always succeeds: with one process there is nobody to share with.
-func (m *Memory) Acquire(context.Context, string, string, time.Duration) bool { return true }

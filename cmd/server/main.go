@@ -1,4 +1,4 @@
-// Command server runs the DailyBoard API: sync, devices, server reminders and the push worker.
+// Command server runs the DailyBoard API: sync, account deletion and the hourly clean-up.
 package main
 
 import (
@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -20,7 +19,6 @@ import (
 	"github.com/KoushikMallik-developer/techomato-dailyboard-api/internal/config"
 	"github.com/KoushikMallik-developer/techomato-dailyboard-api/internal/db"
 	"github.com/KoushikMallik-developer/techomato-dailyboard-api/internal/limit"
-	"github.com/KoushikMallik-developer/techomato-dailyboard-api/internal/push"
 	"github.com/KoushikMallik-developer/techomato-dailyboard-api/internal/store"
 )
 
@@ -61,7 +59,6 @@ func run(log *slog.Logger) error {
 	st := store.New(pool)
 
 	var lim limit.Limiter = &limit.Memory{PerMinute: cfg.RatePerMinute, Now: time.Now}
-	var lease push.Lease = lim.(*limit.Memory)
 	if cfg.RedisURL != "" {
 		opt, err := redis.ParseURL(cfg.RedisURL)
 		if err != nil {
@@ -75,25 +72,22 @@ func run(log *slog.Logger) error {
 		}
 		cancel()
 		r := &limit.Redis{C: rc, PerMinute: cfg.RatePerMinute, Now: time.Now}
-		lim, lease = r, r
+		lim = r
 	}
 
-	senders := map[string]push.Sender{"expo": push.NewExpo(cfg.ExpoAccessToken), "fcm": push.Off{Why: "FIREBASE_SERVICE_ACCOUNT is not set"}}
-	if len(cfg.FirebaseServiceAccount) > 0 {
-		f, err := push.NewFCM(ctx, cfg.FirebaseServiceAccount, cfg.FirebaseProjectID)
-		if err != nil {
-			return err
+	// shortcut: every replica runs this; two at once can deadlock on the same rows, and the loser just tries again next hour.
+	go func() {
+		for {
+			if err := st.Cleanup(ctx, time.Now(), cfg.TombstoneDays); err != nil {
+				log.Error("cleanup", "err", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Hour):
+			}
 		}
-		senders["fcm"] = f
-	} else {
-		log.Warn("FIREBASE_SERVICE_ACCOUNT is not set: Android push is off")
-	}
-	if cfg.PushWorker {
-		host, _ := os.Hostname()
-		w := &push.Worker{Queue: st, Senders: senders, Lease: lease, Holder: host + ":" + strconv.Itoa(os.Getpid()),
-			Interval: cfg.PushInterval, StaleAfter: time.Hour, TombstoneDays: cfg.TombstoneDays, Log: log, Now: time.Now}
-		go w.Run(ctx)
-	}
+	}()
 
 	srv := &api.Server{Store: st, Auth: auth.NewFirebase(cfg.FirebaseProjectID), Limiter: lim, Log: log, Origins: cfg.CORSOrigins, Now: time.Now, Version: version}
 	hs := &http.Server{Addr: cfg.Addr(), Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 120 * time.Second}

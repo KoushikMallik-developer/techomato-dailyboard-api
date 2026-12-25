@@ -19,7 +19,7 @@ func setup(t *testing.T) (*store.Store, context.Context) {
 	s := store.New(pool)
 	ctx := context.Background()
 	for _, u := range []string{"u1", "u2"} {
-		if err := s.EnsureUser(ctx, u, u+"@x.y"); err != nil {
+		if err := s.EnsureUser(ctx, u, u+"@x.y", time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -40,7 +40,7 @@ func TestPushPullAndConflicts(t *testing.T) {
 	if _, _, err := s.Push(ctx, "u2", "x", []store.Change{{Col: "habits", ID: "1", Data: raw(`{"n":"Other"}`)}}); err != nil {
 		t.Fatal(err)
 	}
-	p, err := s.Pull(ctx, "u1", 0, 10)
+	p, err := s.Pull(ctx, "u1", 0, 10, false)
 	if err != nil || len(p.Changes) != 3 || p.Cursor != 3 || p.More {
 		t.Fatalf("pull: %+v %v", p, err)
 	}
@@ -64,29 +64,25 @@ func TestPushPullAndConflicts(t *testing.T) {
 	if ap[0].Ver != 5 {
 		t.Fatalf("delete version %v", ap)
 	}
-	p, _ = s.Pull(ctx, "u1", 0, 10)
+	p, _ = s.Pull(ctx, "u1", 0, 10, false)
 	for _, r := range p.Changes {
 		if r.ID == "2" && r.Col == "habits" {
 			t.Fatal("full pull should skip deleted items")
 		}
 	}
-	p, _ = s.Pull(ctx, "u1", 3, 10)
+	p, _ = s.Pull(ctx, "u1", 3, 10, false)
 	if len(p.Changes) != 2 || !p.Changes[1].Del || p.Changes[1].Data != nil || p.Cursor != 5 {
 		t.Fatalf("pull after 3: %+v", p)
 	}
 	// Paging.
-	p, _ = s.Pull(ctx, "u1", 0, 1)
+	p, _ = s.Pull(ctx, "u1", 0, 1, false)
 	if len(p.Changes) != 1 || !p.More || p.Cursor != p.Changes[0].Ver {
 		t.Fatalf("paging: %+v", p)
 	}
 	// Nothing new: the cursor stays.
-	p, _ = s.Pull(ctx, "u1", 5, 10)
+	p, _ = s.Pull(ctx, "u1", 5, 10, false)
 	if len(p.Changes) != 0 || p.Cursor != 5 {
 		t.Fatalf("empty pull: %+v", p)
-	}
-	info, err := s.UserInfo(ctx, "u1")
-	if err != nil || info.Ver != 5 || info.Items != 2 {
-		t.Fatalf("info %+v %v", info, err)
 	}
 	// Unknown user.
 	if _, _, err := s.Push(ctx, "nobody", "", []store.Change{{Col: "a", ID: "1", Data: raw(`1`)}}); err != store.ErrNotFound {
@@ -119,7 +115,7 @@ func TestConcurrentPushesKeepOrder(t *testing.T) {
 			finished = true
 		default:
 		}
-		p, err := s.Pull(ctx, "u1", cursor, 7)
+		p, err := s.Pull(ctx, "u1", cursor, 7, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +130,7 @@ func TestConcurrentPushesKeepOrder(t *testing.T) {
 			cursor = r.Ver
 		}
 		if finished && !p.More {
-			p, _ = s.Pull(ctx, "u1", cursor, 1000)
+			p, _ = s.Pull(ctx, "u1", cursor, 1000, false)
 			if len(p.Changes) == 0 {
 				break
 			}
@@ -152,84 +148,32 @@ func TestCleanupForcesReset(t *testing.T) {
 	if err := s.Cleanup(ctx, time.Now().Add(200*24*time.Hour), 180); err != nil {
 		t.Fatal(err)
 	}
-	p, _ := s.Pull(ctx, "u1", 2, 10)
+	p, _ := s.Pull(ctx, "u1", 2, 10, false)
 	if !p.Reset || len(p.Changes) != 1 || p.Changes[0].ID != "2" {
 		t.Fatalf("a phone older than the cleanup should rebuild: %+v", p)
 	}
-	p, _ = s.Pull(ctx, "u1", 3, 10)
+	p, _ = s.Pull(ctx, "u1", 3, 10, false)
 	if p.Reset {
 		t.Fatal("an up-to-date phone needs no rebuild")
 	}
+	if p, _ = s.Pull(ctx, "u1", 2, 10, true); p.Reset {
+		t.Fatal("a later page of a full download must not restart it")
+	}
 }
 
-func TestDevicesAndReminders(t *testing.T) {
+func TestDeleteUser(t *testing.T) {
 	s, ctx := setup(t)
-	if err := s.UpsertDevice(ctx, "u1", store.Device{ID: "dev-0001", Platform: "android", Kind: "fcm", Token: "tok1"}); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now().Truncate(time.Millisecond)
-	list := []store.Reminder{
-		{At: now.Add(-time.Minute), Title: "Bill", Body: "due today"},
-		{At: now.Add(-2 * time.Hour), Title: "Old", Body: ""},
-		{At: now.Add(time.Hour), Title: "Later", Body: "", Loud: true},
-	}
-	if err := s.ReplaceReminders(ctx, "u2", "dev-0001", list); err != store.ErrNotFound {
-		t.Fatalf("another user's device: %v", err)
-	}
-	if err := s.ReplaceReminders(ctx, "u1", "dev-0001", list); err != nil {
-		t.Fatal(err)
-	}
-	due, err := s.TakeDue(ctx, now, 10, time.Hour)
-	if err != nil || len(due) != 2 {
-		t.Fatalf("due: %+v %v", due, err)
-	}
-	stale := 0
-	for _, d := range due {
-		if d.Token != "tok1" || d.Kind != "fcm" {
-			t.Fatalf("device info missing: %+v", d)
-		}
-		if d.Stale {
-			stale++
-		}
-	}
-	if stale != 1 {
-		t.Fatalf("one reminder is too late to send, got %d stale", stale)
-	}
-	if again, _ := s.TakeDue(ctx, now, 10, time.Hour); len(again) != 0 {
-		t.Fatal("a reminder is taken once")
-	}
-	// Sending the same list again must not resend what was sent, and drops what is no longer listed.
-	if err := s.ReplaceReminders(ctx, "u1", "dev-0001", list[:1]); err != nil {
-		t.Fatal(err)
-	}
-	if later, _ := s.TakeDue(ctx, now.Add(2*time.Hour), 10, time.Hour); len(later) != 0 {
-		t.Fatalf("sent reminder came back or removed one stayed: %+v", later)
-	}
-	// The phone signs in to another account: it moves, with no reminders from the old one.
-	s.ReplaceReminders(ctx, "u1", "dev-0001", list[2:]) //nolint:errcheck
-	if err := s.UpsertDevice(ctx, "u2", store.Device{ID: "dev-0001", Platform: "android", Kind: "fcm", Token: "tok1"}); err != nil {
-		t.Fatal(err)
-	}
-	if later, _ := s.TakeDue(ctx, now.Add(2*time.Hour), 10, time.Hour); len(later) != 0 {
-		t.Fatalf("old account's reminders should be gone: %+v", later)
-	}
-	if err := s.DeleteDevice(ctx, "u1", "dev-0001"); err != store.ErrNotFound {
-		t.Fatalf("u1 no longer owns it: %v", err)
-	}
-	// A new device with the same token replaces the old row.
-	s.UpsertDevice(ctx, "u2", store.Device{ID: "dev-0002", Platform: "android", Kind: "fcm", Token: "tok1"}) //nolint:errcheck
-	if info, _ := s.UserInfo(ctx, "u2"); info.Devices != 1 {
-		t.Fatalf("devices %d", info.Devices)
-	}
-	// Deleting the account removes everything.
 	s.Push(ctx, "u2", "", []store.Change{{Col: "a", ID: "1", Data: raw(`1`)}}) //nolint:errcheck
 	if err := s.DeleteUser(ctx, "u2"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.UserInfo(ctx, "u2"); err != store.ErrNotFound {
+	if _, _, err := s.Push(ctx, "u2", "", []store.Change{{Col: "a", ID: "2", Data: raw(`2`)}}); err != store.ErrNotFound {
 		t.Fatalf("user still there: %v", err)
 	}
-	if err := s.Cleanup(ctx, now.Add(72*time.Hour), 180); err != nil {
+	if p, _ := s.Pull(ctx, "u2", 0, 10, false); len(p.Changes) != 0 {
+		t.Fatalf("data left behind: %+v", p)
+	}
+	if err := s.Cleanup(ctx, time.Now().Add(72*time.Hour), 180); err != nil {
 		t.Fatal(err)
 	}
 }
