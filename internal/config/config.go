@@ -23,7 +23,7 @@ type Config struct {
 	FirebaseServiceAccount []byte // FIREBASE_SERVICE_ACCOUNT (raw JSON or base64), optional: needed only for FCM push
 	ExpoAccessToken        string // EXPO_ACCESS_TOKEN, optional
 
-	PushWorker    bool          // PUSH_WORKER, default true
+	PushWorker    bool          // PUSH_WORKER, default true. Also runs the hourly cleanup of old delete markers: leave it on even with no push.
 	PushInterval  time.Duration // PUSH_INTERVAL, default 20s
 	CORSOrigins   []string      // CORS_ORIGINS, comma separated, default "*"
 	RatePerMinute int           // RATE_LIMIT_PER_MINUTE, default 240

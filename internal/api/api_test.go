@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/KoushikMallik-developer/techomato-dailyboard-api/internal/api"
 	"github.com/KoushikMallik-developer/techomato-dailyboard-api/internal/auth"
 	"github.com/KoushikMallik-developer/techomato-dailyboard-api/internal/limit"
@@ -18,12 +20,15 @@ import (
 	"github.com/KoushikMallik-developer/techomato-dailyboard-api/internal/testdb"
 )
 
-// fakeAuth accepts "tok-<uid>" (verified) and "unverified-<uid>".
+// fakeAuth accepts "tok-<uid>" (verified), "later-<uid>" (signed in after now) and "unverified-<uid>".
 type fakeAuth struct{}
 
 func (fakeAuth) Verify(_ context.Context, tok string) (auth.User, error) {
 	if uid, ok := strings.CutPrefix(tok, "tok-"); ok {
 		return auth.User{UID: uid, Email: uid + "@x.y", Verified: true}, nil
+	}
+	if uid, ok := strings.CutPrefix(tok, "later-"); ok {
+		return auth.User{UID: uid, Email: uid + "@x.y", Verified: true, SignedIn: time.Now().Add(time.Minute)}, nil
 	}
 	if uid, ok := strings.CutPrefix(tok, "unverified-"); ok {
 		return auth.User{UID: uid, Email: uid + "@x.y"}, nil
@@ -32,7 +37,11 @@ func (fakeAuth) Verify(_ context.Context, tok string) (auth.User, error) {
 }
 
 func newServer(t *testing.T, perMinute int) *httptest.Server {
-	pool := testdb.New(t)
+	return serve(t, testdb.New(t), perMinute)
+}
+
+// serve starts one replica on the database.
+func serve(t *testing.T, pool *pgxpool.Pool, perMinute int) *httptest.Server {
 	s := &api.Server{Store: store.New(pool), Auth: fakeAuth{}, Limiter: &limit.Memory{PerMinute: perMinute, Now: time.Now},
 		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Origins: []string{"https://app.example"}, Now: time.Now}
 	ts := httptest.NewServer(s.Handler())
@@ -150,8 +159,36 @@ func TestAPI(t *testing.T) {
 	if c, _ := do(t, ts, "DELETE", "/v1/account", "tok-a", ""); c != 204 {
 		t.Fatalf("delete account: %d", c)
 	}
-	if _, b := do(t, ts, "GET", "/v1/sync", "tok-a", ""); len(b["changes"].([]any)) != 0 {
-		t.Fatalf("data left after delete: %v", b)
+	// A sign-in from before the delete cannot put anything back, but can ask for the delete again.
+	if c, _ := do(t, ts, "POST", "/v1/sync", "tok-a", `{"changes":[{"col":"a","id":"1","data":1}]}`); c != 401 {
+		t.Fatalf("old sign-in pushed after delete: %d", c)
+	}
+	if c, _ := do(t, ts, "DELETE", "/v1/account", "tok-a", ""); c != 204 {
+		t.Fatalf("delete again: %d", c)
+	}
+	if c, b := do(t, ts, "GET", "/v1/sync", "later-a", ""); c != 200 || len(b["changes"].([]any)) != 0 {
+		t.Fatalf("data left after delete: %d %v", c, b)
+	}
+	// Versions of a recreated account start far above what the phones have seen.
+	_, b = do(t, ts, "POST", "/v1/sync", "later-a", `{"changes":[{"col":"a","id":"1","data":1}]}`)
+	if v := b["applied"].([]any)[0].(map[string]any)["ver"].(float64); v < 1e12 {
+		t.Fatalf("version after delete: %v", v)
+	}
+}
+
+func TestDeleteOnAnotherReplica(t *testing.T) {
+	pool := testdb.New(t)
+	a, b := serve(t, pool, 100), serve(t, pool, 100)
+	push := `{"changes":[{"col":"a","id":"1","data":1}]}`
+	do(t, b, "GET", "/v1/sync", "tok-a", "") // b now remembers the account
+	if c, _ := do(t, a, "DELETE", "/v1/account", "tok-a", ""); c != 204 {
+		t.Fatalf("delete account: %d", c)
+	}
+	if c, _ := do(t, b, "POST", "/v1/sync", "later-a", push); c != 500 {
+		t.Fatalf("first push through the stale replica: %d", c)
+	}
+	if c, body := do(t, b, "POST", "/v1/sync", "later-a", push); c != 200 {
+		t.Fatalf("second push: %d %v", c, body)
 	}
 }
 
